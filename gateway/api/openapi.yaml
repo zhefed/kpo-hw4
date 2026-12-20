@@ -1,0 +1,222 @@
+openapi: 3.0.3
+info:
+  title: ВышМаркет API
+  version: 1.0.0
+  description: |
+    Внешний API Gateway. Gateway только маршрутизирует запросы:
+    `/user/{user_id}/account...` уходит в Payments Service, `/user/{user_id}/orders...` — в Orders Service.
+
+    `user_id` передаётся в пути и считается выданным инфраструктурой компании, при тестировании его указывают вручную.
+
+    Суммы — строки с не больше чем двумя знаками после запятой, строго больше 0.
+
+    Оплата заказа асинхронная: заказ создаётся в статусе `NEW`, затем через Kafka переходит
+    в `FINISHED` (оплата прошла) или `CANCELLED` (счёта нет или денег не хватает).
+    Статус можно смотреть через `GET /user/{user_id}/orders/{id}`.
+
+servers:
+  - url: http://localhost:8080
+
+tags:
+  - name: Счёт
+    description: Payments Service
+  - name: Заказы
+    description: Orders Service
+
+paths:
+  /user/{user_id}/account:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+    post:
+      tags: [Счёт]
+      summary: Создать счёт
+      description: Создаёт счёт с нулевым балансом. У пользователя не больше одного счёта.
+      responses:
+        '201':
+          description: Счёт создан
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+              example: { user_id: u1, balance: '0.00' }
+        '409':
+          description: Счёт уже существует
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: счёт уже существует }
+        '502': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [Счёт]
+      summary: Посмотреть баланс
+      responses:
+        '200':
+          description: Счёт с балансом
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+              example: { user_id: u1, balance: '150.00' }
+        '404': { $ref: '#/components/responses/AccountNotFound' }
+        '502': { $ref: '#/components/responses/Unavailable' }
+
+  /user/{user_id}/account/add:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+    post:
+      tags: [Счёт]
+      summary: Пополнить счёт
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount: { $ref: '#/components/schemas/Money' }
+            example: { amount: '100.50' }
+      responses:
+        '200':
+          description: Счёт пополнен, в ответе новый баланс
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+              example: { user_id: u1, balance: '250.50' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/AccountNotFound' }
+        '502': { $ref: '#/components/responses/Unavailable' }
+
+  /user/{user_id}/orders:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+    post:
+      tags: [Заказы]
+      summary: Создать заказ
+      description: |
+        Создаёт заказ в статусе `NEW` и асинхронно запускает его оплату.
+        Есть ли у пользователя счёт, не проверяется: если нет, заказ станет `CANCELLED`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount, description]
+              properties:
+                amount: { $ref: '#/components/schemas/Money' }
+                description:
+                  type: string
+                  description: Обязательно, но может быть пустой строкой
+            example: { amount: '99.90', description: Кружка «Я сдал КПО» }
+      responses:
+        '201':
+          description: Заказ создан, оплата запущена
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+              example: { id: 1, user_id: u1, amount: '99.90', description: Кружка «Я сдал КПО», status: NEW }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '502': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [Заказы]
+      summary: Список заказов
+      description: Заказы пользователя по возрастанию `id`.
+      responses:
+        '200':
+          description: Заказы пользователя, возможно пустой список
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Order' }
+              example:
+                - { id: 1, user_id: u1, amount: '99.90', description: Кружка «Я сдал КПО», status: FINISHED }
+                - { id: 2, user_id: u1, amount: '1000.00', description: '', status: CANCELLED }
+        '502': { $ref: '#/components/responses/Unavailable' }
+
+  /user/{user_id}/orders/{id}:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+      - name: id
+        in: path
+        required: true
+        description: id заказа
+        schema: { type: integer, format: int64, minimum: 1 }
+        example: 1
+    get:
+      tags: [Заказы]
+      summary: Статус заказа
+      responses:
+        '200':
+          description: Заказ с текущим статусом
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+              example: { id: 1, user_id: u1, amount: '99.90', description: Кружка «Я сдал КПО», status: FINISHED }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404':
+          description: Заказа нет или он принадлежит другому пользователю
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: заказ не найден }
+        '502': { $ref: '#/components/responses/Unavailable' }
+
+components:
+  parameters:
+    UserID:
+      name: user_id
+      in: path
+      required: true
+      description: Идентификатор пользователя, любая непустая строка
+      schema: { type: string }
+      example: u1
+
+  schemas:
+    Money:
+      type: string
+      description: Сумма строкой, строго больше 0, не больше двух знаков после запятой
+      example: '100.50'
+    Account:
+      type: object
+      required: [user_id, balance]
+      properties:
+        user_id: { type: string }
+        balance: { type: string, description: Баланс строкой с двумя знаками после запятой }
+    Order:
+      type: object
+      required: [id, user_id, amount, description, status]
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: string }
+        amount: { type: string }
+        description: { type: string }
+        status:
+          type: string
+          enum: [NEW, FINISHED, CANCELLED]
+          description: |
+            `NEW` — сразу после создания, `FINISHED` — оплата прошла, `CANCELLED` — оплата не прошла
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+
+  responses:
+    BadRequest:
+      description: Невалидное тело, сумма или id заказа
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: 'сумма должна быть строкой с числом больше 0 и не больше чем с двумя знаками после запятой' }
+    AccountNotFound:
+      description: Счёта нет
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: счёт не найден }
+    Unavailable:
+      description: Внутренний сервис недоступен
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: сервис недоступен }
